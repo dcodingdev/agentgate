@@ -10,6 +10,9 @@ from app.agents.graph import get_graph
 from app.agents.state import SWEState
 from app.database.connection import get_run_metadata, save_run_metadata
 from app.database.models import RunMetadata
+from app.execution.e2b_sandbox import kill_sandbox
+from app.tools.token_store import token_store
+from app.utils.redaction import redact_secrets
 
 logger = logging.getLogger(__name__)
 
@@ -46,11 +49,7 @@ class AgentService:
         logger.info("Starting run %s for repo %s and issue %s", thread_id, clean_repo, issue_url)
 
         if github_token:
-            try:
-                from app.tools.mcp_client import get_mcp_client
-                get_mcp_client().set_active_token(github_token)
-            except Exception as e:
-                logger.warning("Could not set active user GitHub token: %s", e)
+            token_store.set(thread_id, github_token)
 
         # 1. Record metadata in database
         metadata = RunMetadata(
@@ -69,6 +68,7 @@ class AgentService:
             "issue_title": issue_title or "Resolve GitHub Issue",
             "issue_description": issue_description or "Autonomous bug resolution request",
             "github_token": None,
+            "patch_files": {},
             "test_attempts": 0,
             "max_test_attempts": 3,
             "risk_score": 0.0,
@@ -138,6 +138,7 @@ class AgentService:
                             logger.debug("Skipping non-dict chunk update for node %s: %s", node_name, type(update))
                             continue
 
+                    raw_msg = str(update.get("messages", [""])[-1]) if update.get("messages") else ""
                     event_payload = {
                         "event": "node_update",
                         "data": {
@@ -146,7 +147,7 @@ class AgentService:
                             "status": update.get("status", "running"),
                             "risk_score": update.get("risk_score"),
                             "pr_url": update.get("pr_url"),
-                            "message": str(update.get("messages", [""])[-1]) if update.get("messages") else "",
+                            "message": redact_secrets(raw_msg),
                         },
                     }
                     await queue.put(event_payload)
@@ -201,13 +202,24 @@ class AgentService:
                 await save_run_metadata(updated_metadata)
 
         except Exception as exc:
-            logger.exception("Error executing graph for thread %s: %s", thread_id, exc)
+            safe_error = redact_secrets(str(exc))
+            logger.exception("Error executing graph for thread %s: %s", thread_id, safe_error)
+            try:
+                snapshot = await graph.aget_state(config)
+                sandbox_id = snapshot.values.get("sandbox_id") if snapshot and snapshot.values else None
+                if sandbox_id:
+                    await kill_sandbox(sandbox_id)
+            except Exception as cleanup_exc:
+                logger.warning("Cleanup after error for %s failed: %s", thread_id, redact_secrets(str(cleanup_exc)))
+
             err_metadata = await get_run_metadata(thread_id)
             if err_metadata:
                 err_metadata.status = "failed"
-                err_metadata.error_message = str(exc)
+                err_metadata.error_message = safe_error
                 await save_run_metadata(err_metadata)
-            await queue.put({"event": "error", "data": {"error": str(exc), "thread_id": thread_id}})
+            await queue.put({"event": "error", "data": {"error": safe_error, "thread_id": thread_id}})
+        finally:
+            token_store.clear(thread_id)
 
     async def stream_events(self, thread_id: str) -> AsyncGenerator[str, None]:
         """Yield Server-Sent Events (SSE) for the specified run with Heroku-safe keep-alive."""
@@ -247,11 +259,7 @@ class AgentService:
             action,
         )
         if github_token:
-            try:
-                from app.tools.mcp_client import get_mcp_client
-                get_mcp_client().set_active_token(github_token)
-            except Exception as e:
-                logger.warning("Could not set active user GitHub token on resume: %s", e)
+            token_store.set(thread_id, github_token)
 
         graph = get_graph()
         config = {"configurable": {"thread_id": thread_id}}
@@ -259,81 +267,95 @@ class AgentService:
         effective_action = action or ("approve" if approved else ("request_changes" if feedback else "reject"))
 
         if effective_action == "reject":
-            logger.info("Run %s rejected and purged by user.", thread_id)
-
-            # 1. Update metadata in database
-            metadata = await get_run_metadata(thread_id)
-            if metadata:
-                metadata.status = "rejected"
-                metadata.error_message = feedback or "Run rejected and purged by user"
-                await save_run_metadata(metadata)
-
-            # 2. Kill sandbox microVM if present
             try:
-                snapshot = await graph.aget_state(config)
-                values = snapshot.values if snapshot else {}
-                sandbox_id = values.get("sandbox_id")
-                if sandbox_id:
-                    from app.execution.e2b_sandbox import kill_sandbox
-                    await kill_sandbox(sandbox_id)
-                    logger.info("Terminated sandbox %s for rejected run %s", sandbox_id, thread_id)
-            except Exception as exc:
-                logger.warning("Could not terminate sandbox for run %s: %s", thread_id, exc)
+                logger.info("Run %s rejected and purged by user.", thread_id)
+                safe_feedback = redact_secrets(feedback) if feedback else None
 
-            # 3. Update graph state to rejected
-            state_update: Dict[str, Any] = {
-                "hitl_approved": False,
-                "hitl_feedback": None,
-                "hitl_action": "reject",
-                "status": "rejected",
-                "error": feedback or "Run rejected and purged by user.",
-            }
-            await graph.aupdate_state(config, state_update, as_node="hitl")
+                # 1. Update metadata in database
+                metadata = await get_run_metadata(thread_id)
+                if metadata:
+                    metadata.status = "rejected"
+                    metadata.error_message = safe_feedback or "Run rejected and purged by user"
+                    await save_run_metadata(metadata)
 
-            # 4. Push rejected SSE event and done
-            queue = self._get_or_create_queue(thread_id)
-            await queue.put({
-                "event": "rejected",
-                "data": {
-                    "thread_id": thread_id,
+                # 2. Kill sandbox microVM if present
+                try:
+                    snapshot = await graph.aget_state(config)
+                    values = snapshot.values if snapshot else {}
+                    sandbox_id = values.get("sandbox_id")
+                    if sandbox_id:
+                        await kill_sandbox(sandbox_id)
+                        logger.info("Terminated sandbox %s for rejected run %s", sandbox_id, thread_id)
+                except Exception as exc:
+                    logger.warning("Could not terminate sandbox for run %s: %s", thread_id, redact_secrets(str(exc)))
+
+                # 3. Update graph state to rejected
+                state_update: Dict[str, Any] = {
+                    "hitl_approved": False,
+                    "hitl_feedback": None,
+                    "hitl_action": "reject",
                     "status": "rejected",
-                    "reason": feedback or "Run rejected and purged by user.",
-                    "message": f"Run rejected and sandbox purged: {feedback or 'No reason provided'}",
-                },
-            })
-            await queue.put({"event": "done", "data": {"thread_id": thread_id}})
+                    "sandbox_id": None,
+                    "error": safe_feedback or "Run rejected and purged by user.",
+                }
+                await graph.aupdate_state(config, state_update, as_node="hitl")
 
-            return {
-                "status": "rejected",
-                "thread_id": thread_id,
-                "approved": False,
-                "message": "Run rejected and sandbox purged successfully.",
-            }
+                # 4. Push rejected SSE event and done
+                queue = self._get_or_create_queue(thread_id)
+                await queue.put({
+                    "event": "rejected",
+                    "data": {
+                        "thread_id": thread_id,
+                        "status": "rejected",
+                        "reason": safe_feedback or "Run rejected and purged by user.",
+                        "message": f"Run rejected and sandbox purged: {safe_feedback or 'No reason provided'}",
+                    },
+                })
+                await queue.put({"event": "done", "data": {"thread_id": thread_id}})
+
+                return {
+                    "status": "rejected",
+                    "thread_id": thread_id,
+                    "approved": False,
+                    "message": "Run rejected and sandbox purged successfully.",
+                }
+            finally:
+                token_store.clear(thread_id)
 
         elif approved:
-            # Update state directly via graph.aupdate_state
-            state_update: Dict[str, Any] = {
-                "hitl_approved": True,
-                "hitl_feedback": None,
-                "hitl_action": "approve",
-                "status": "running",
-            }
-            await graph.aupdate_state(config, state_update, as_node="hitl")
-            # For approvals, execute pr_agent synchronously to generate and return PR immediately
-            await self._execute_graph(thread_id, None)
-            metadata = await get_run_metadata(thread_id)
-            pr_url = metadata.pr_url if metadata else None
-            return {
-                "status": "completed",
-                "thread_id": thread_id,
-                "approved": True,
-                "pr_url": pr_url or f"https://github.com/pull/1",
-            }
+            try:
+                # Update state directly via graph.aupdate_state
+                state_update: Dict[str, Any] = {
+                    "hitl_approved": True,
+                    "hitl_feedback": None,
+                    "hitl_action": "approve",
+                    "status": "running",
+                }
+                await graph.aupdate_state(config, state_update, as_node="hitl")
+                # Execute pr_agent synchronously to create commit, branch, and PR via GitHub API
+                await self._execute_graph(thread_id, None)
+                metadata = await get_run_metadata(thread_id)
+                if not metadata or metadata.status == "failed" or not metadata.pr_url:
+                    err_detail = (
+                        metadata.error_message
+                        if metadata and metadata.error_message
+                        else "Pull Request creation failed."
+                    )
+                    raise RuntimeError(redact_secrets(err_detail))
+
+                return {
+                    "status": "completed",
+                    "thread_id": thread_id,
+                    "approved": True,
+                    "pr_url": metadata.pr_url,
+                }
+            finally:
+                token_store.clear(thread_id)
         else:
             # Request revisions
             state_update: Dict[str, Any] = {
                 "hitl_approved": False,
-                "hitl_feedback": feedback,
+                "hitl_feedback": redact_secrets(feedback) if feedback else feedback,
                 "hitl_action": "request_changes",
                 "status": "running",
             }

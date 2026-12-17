@@ -27,6 +27,12 @@ export const SetupScreen: React.FC<SetupScreenProps> = ({
   githubUsername: propGithubUsername,
   onOpenSecretModal,
 }) => {
+  // Access code stored in sessionStorage (clears on tab close)
+  const [accessCode, setAccessCode] = useState<string>(() => {
+    return (
+      typeof window !== 'undefined' && sessionStorage.getItem('agentgate_access_code')
+    ) || ''
+  })
   // Dual-vocabulary labels
   const { primary: safeLabTitle, secondary: safeLabTech } = formatDualTerm(
     'Patch & Test',
@@ -192,6 +198,39 @@ export const SetupScreen: React.FC<SetupScreenProps> = ({
           Enter a target GitHub issue to launch deterministic agent resolution.
         </p>
       </div>
+
+      {/* Access Code */}
+      <section className="p-3.5 bg-[#fffdf8] border-2 border-[#18181b] rounded-xl space-y-2 shadow-[2px_2px_0px_#18181b]">
+        <div className="flex items-center justify-between">
+          <label
+            htmlFor="access-code-input"
+            className="text-sm font-extrabold text-[#18181b] uppercase tracking-wider"
+          >
+            Access Code
+          </label>
+          {accessCode.trim() && (
+            <span className="text-xs font-mono font-bold text-[#0d9488] bg-[#ecfdf5] border border-[#a7f3d0] px-2 py-0.5 rounded">
+              Set
+            </span>
+          )}
+        </div>
+        <input
+          id="access-code-input"
+          type="text"
+          value={accessCode}
+          onChange={(e) => {
+            setAccessCode(e.target.value)
+            if (typeof window !== 'undefined') {
+              sessionStorage.setItem('agentgate_access_code', e.target.value.trim())
+            }
+          }}
+          placeholder="Enter access code"
+          className="w-full bg-white border-2 border-[#18181b] rounded-lg px-3.5 py-2.5 text-sm font-mono text-[#18181b] focus:outline-none focus:border-[#0d9488] shadow-[2px_2px_0px_#18181b]"
+        />
+        <p className="text-xs text-[#666666] mt-1">
+          Access code sent with every API request as the X-Access-Code header. Clears when you close the tab.
+        </p>
+      </section>
 
       {/* Secret Key Notice if not inserted */}
       {!hasSecret && (

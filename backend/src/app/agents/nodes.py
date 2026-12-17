@@ -2,17 +2,34 @@
 
 import logging
 import re
+import uuid
 from typing import Any, Dict
 # pyrefly: ignore[missing-import]
 from langchain_core.messages import AIMessage
+# pyrefly: ignore[missing-import]
+from langchain_core.runnables import RunnableConfig
 from app.agents.state import SWEState
 from app.config import get_settings
-from app.execution.e2b_sandbox import create_sandbox, init_sandbox_repo_sync
+from app.execution.e2b_sandbox import (
+    capture_sandbox_patch,
+    create_sandbox,
+    kill_sandbox,
+)
 from app.tools.code_executor import apply_patch, run_tests, search_code, read_repo_file
-from app.tools.mcp_tools import create_pull_request, fetch_github_issue
-from app.tools.repo_tools_server import compute_risk_score_fn
+from app.tools.mcp_client import get_mcp_client
+from app.tools.mcp_tools import fetch_github_issue
+from app.tools.tool_gateway import mcp_compute_risk_score, mcp_parse_test_output
 
 logger = logging.getLogger(__name__)
+
+
+def _resolve_thread_id(state: SWEState, config: RunnableConfig) -> str:
+    """Extract thread_id cleanly from RunnableConfig or SWEState."""
+    return str(
+        (config or {}).get("configurable", {}).get("thread_id")
+        or state.get("thread_id")
+        or ""
+    )
 
 
 async def guardrail_node(state: SWEState) -> Dict[str, Any]:
@@ -47,21 +64,23 @@ async def guardrail_node(state: SWEState) -> Dict[str, Any]:
     }
 
 
-async def supervisor_node(state: SWEState) -> Dict[str, Any]:
+async def supervisor_node(state: SWEState, config: RunnableConfig) -> Dict[str, Any]:
     """Autonomous Supervisor: evaluates current state and decides the next strategic step."""
-    logger.info("Executing supervisor_node for thread %s", state.get("thread_id"))
+    thread_id = _resolve_thread_id(state, config)
+    logger.info("Executing supervisor_node for thread %s", thread_id)
     sandbox_id = state.get("sandbox_id")
+    base_branch = state.get("base_branch")
 
     if not sandbox_id:
+        tarball_bytes, default_branch = await get_mcp_client().download_repo_tarball(
+            repo=state.get("repo", ""),
+            thread_id=thread_id,
+        )
+        base_branch = base_branch or default_branch
         sandbox_id = await create_sandbox(
             repo=state.get("repo"),
-            github_token=state.get("github_token"),
-        )
-    else:
-        init_sandbox_repo_sync(
-            sandbox_id,
-            repo=state.get("repo"),
-            token=state.get("github_token"),
+            tarball_bytes=tarball_bytes,
+            patch_files=state.get("patch_files") or None,
         )
 
     issue_title = (state.get("issue_title") or "").lower()
@@ -136,6 +155,7 @@ async def supervisor_node(state: SWEState) -> Dict[str, Any]:
     logger.info("Supervisor decided [%s]: %s", decision, reasoning)
     return {
         "sandbox_id": sandbox_id,
+        "base_branch": base_branch,
         "supervisor_decision": decision,
         "supervisor_reasoning": reasoning,
         "status": "running",
@@ -143,9 +163,10 @@ async def supervisor_node(state: SWEState) -> Dict[str, Any]:
     }
 
 
-async def issue_analysis_node(state: SWEState) -> Dict[str, Any]:
+async def issue_analysis_node(state: SWEState, config: RunnableConfig) -> Dict[str, Any]:
     """Parallel Research Worker 1: Extract bug mechanics, issue discussion, and reproduction steps."""
-    logger.info("Executing issue_analysis_node for thread %s", state.get("thread_id"))
+    thread_id = _resolve_thread_id(state, config)
+    logger.info("Executing issue_analysis_node for thread %s", thread_id)
     issue_desc = state.get("issue_description", "")
     issue_title = state.get("issue_title", "")
     repo = state.get("repo", "")
@@ -156,7 +177,7 @@ async def issue_analysis_node(state: SWEState) -> Dict[str, Any]:
         f"Target repository: {repo}."
     )
 
-    # Fetch GitHub issue details via MCP if applicable
+    # Fetch GitHub issue details via REST integration using per-thread token store
     match = re.search(r"issues/(\d+)", issue_url)
     if match and repo:
         try:
@@ -164,7 +185,7 @@ async def issue_analysis_node(state: SWEState) -> Dict[str, Any]:
             issue_data = fetch_github_issue.invoke({
                 "repo": repo,
                 "issue_number": issue_id,
-                "github_token": state.get("github_token") or "",
+                "thread_id": thread_id,
                 "issue_title": issue_title,
                 "issue_description": issue_desc,
             })
@@ -264,9 +285,9 @@ async def aggregate_research_node(state: SWEState) -> Dict[str, Any]:
     }
 
 
-async def research_node(state: SWEState) -> Dict[str, Any]:
+async def research_node(state: SWEState, config: RunnableConfig) -> Dict[str, Any]:
     """Legacy backward-compatible research node combining parallel research steps."""
-    res1 = await issue_analysis_node(state)
+    res1 = await issue_analysis_node(state, config)
     res2 = await code_search_node(state)
     res3 = await docs_lookup_node(state)
     combined_state = {**state, **res1, **res2, **res3}
@@ -301,23 +322,49 @@ async def fix_test_node(state: SWEState) -> Dict[str, Any]:
 
 
 async def verify_node(state: SWEState) -> Dict[str, Any]:
-    """Execute test suite against the sandbox to verify fix."""
-    logger.info("Executing verify_node for sandbox %s", state.get("sandbox_id"))
-    sandbox_id = state.get("sandbox_id", "default_sandbox")
+    """Execute test suite against sandbox, parse output via MCP, capture patch_files."""
+    sandbox_id = state.get("sandbox_id")
+    logger.info("Executing verify_node for sandbox %s", sandbox_id)
 
-    # Run tests using the executor tool
+    if not sandbox_id:
+        raise RuntimeError("Missing active sandbox_id during verification.")
+
+    # Run tests using the executor tool (returns raw_output + structured parse)
     test_result = run_tests.invoke(
         {"sandbox_id": sandbox_id, "test_command": "pytest -v", "target_dir": "/repo"}
     )
 
-    return {
-        "test_results": test_result,
-        "messages": [AIMessage(content=f"Test verification result: {test_result.get('summary')}")],
+    # Parse raw test output via MCP wrapper (fail-closed to "tests not passed" on failure/timeout)
+    parsed = await mcp_parse_test_output(test_result.get("raw_output", ""))
+    parsed["exit_code"] = test_result.get("exit_code")
+
+    # Capture modified file contents (500 KB cap) and real diff in state
+    patch_files, patch_diff, changed_files = await capture_sandbox_patch(sandbox_id)
+
+    attempts = state.get("test_attempts", 1)
+    max_attempts = state.get("max_test_attempts", 3)
+    leaving_sandbox = parsed.get("status") == "passed" or attempts >= max_attempts
+
+    updates: Dict[str, Any] = {
+        "test_results": parsed,
+        "patch_files": patch_files,
+        "messages": [AIMessage(content=f"Test verification result: {parsed.get('summary')}")],
     }
+    if patch_diff:
+        updates["patch_diff"] = patch_diff
+    if changed_files:
+        updates["files_changed"] = changed_files
+
+    # Stop holding the sandbox across human review or PR creation
+    if leaving_sandbox:
+        await kill_sandbox(sandbox_id)
+        updates["sandbox_id"] = None
+
+    return updates
 
 
 async def reviewer_node(state: SWEState) -> Dict[str, Any]:
-    """Compute risk metrics and determine whether human sign-off is required."""
+    """Compute risk metrics via MCP and determine whether human sign-off is required."""
     logger.info("Executing reviewer_node")
     settings = get_settings()
 
@@ -325,7 +372,8 @@ async def reviewer_node(state: SWEState) -> Dict[str, Any]:
     diff_content = state.get("patch_diff") or ""
     diff_lines = len(diff_content.splitlines())
 
-    risk_eval = compute_risk_score_fn(
+    # Compute risk via MCP wrapper (fail-closed to high risk on failure/timeout)
+    risk_eval = await mcp_compute_risk_score(
         files_changed=files_changed,
         diff_lines=diff_lines,
         touches_core_logic=True,
@@ -364,10 +412,12 @@ async def hitl_node(state: SWEState) -> Dict[str, Any]:
     }
 
 
-async def pr_agent_node(state: SWEState) -> Dict[str, Any]:
-    """Generate branch, commit patch, and publish pull request."""
-    logger.info("Executing pr_agent_node")
-    repo = state.get("repo", "org/repo")
+async def pr_agent_node(state: SWEState, config: RunnableConfig) -> Dict[str, Any]:
+    """Create branch, commit patch_files, and publish PR via GitHub Git Data API (no sandbox)."""
+    thread_id = _resolve_thread_id(state, config)
+    logger.info("Executing pr_agent_node for thread %s", thread_id)
+
+    repo = state.get("repo", "")
     title = f"Fix: {state.get('issue_title', 'SWE Automated Bugfix')}"
     body = (
         f"Automated PR created by AgentGate for issue: {state.get('issue_url')}\n\n"
@@ -376,42 +426,21 @@ async def pr_agent_node(state: SWEState) -> Dict[str, Any]:
         f"### Risk Score: {state.get('risk_score', 0.0)}"
     )
 
-    clean_repo = (
-        repo.strip()
-        .removeprefix("https://github.com/")
-        .removeprefix("http://github.com/")
-        .removeprefix("github.com/")
-        .strip("/")
+    issue_match = re.search(r"issues/(\d+)", state.get("issue_url") or "")
+    issue_part = f"issue-{issue_match.group(1)}-" if issue_match else ""
+    branch = f"agentgate-fix-{issue_part}{uuid.uuid4().hex[:6]}"
+    patch_files = state.get("patch_files") or {}
+
+    pr_result = await get_mcp_client().push_patch_and_create_pr(
+        repo=repo,
+        branch=branch,
+        title=title,
+        body=body,
+        patch_files=patch_files,
+        thread_id=thread_id,
+        base=state.get("base_branch") or None,
     )
-    branch = f"agentgate-fix-{state.get('thread_id', '1')}"
-    from app.tools.mcp_client import get_mcp_client
-    token = state.get("github_token") or get_mcp_client().active_user_token or ""
-    sandbox_id = state.get("sandbox_id")
-
-    # If active in sandbox with user token, push the actual committed fix branch to remote
-    if sandbox_id and token:
-        try:
-            from app.execution.e2b_sandbox import run_command
-            push_cmd = (
-                f"cd /repo && "
-                f"git config user.name 'AgentGate Bot' && "
-                f"git config user.email 'bot@agentgate.dev' && "
-                f"git checkout -B {branch} && "
-                f"git add -A && "
-                f"(git commit -m '{title}' || true) && "
-                f"git push https://x-access-token:{token}@github.com/{clean_repo}.git {branch} --force"
-            )
-            await run_command(sandbox_id, push_cmd, timeout=60)
-        except Exception as exc:
-            logger.warning("Could not push branch from sandbox: %s", exc)
-
-    pr_url = create_pull_request.invoke({
-        "repo": repo,
-        "title": title,
-        "head_branch": branch,
-        "body": body,
-        "github_token": token,
-    })
+    pr_url = pr_result["pr_url"]
 
     return {
         "pr_url": pr_url,

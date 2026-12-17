@@ -37,15 +37,16 @@ export default function App() {
   const terminologyMode: TerminologyMode = 'plain' // Permanently Plain mode
 
   // GitHub Secret (PAT) State & Landing Modal
+  // PAT stored in sessionStorage so it clears on tab close; only run ID kept in localStorage
   const [githubToken, setGithubToken] = useState<string>(() => {
-    return (typeof window !== 'undefined' && localStorage.getItem('agentgate_github_token')) || ''
+    return (typeof window !== 'undefined' && sessionStorage.getItem('agentgate_github_token')) || ''
   })
   const [githubUsername, setGithubUsername] = useState<string>(() => {
-    return (typeof window !== 'undefined' && localStorage.getItem('agentgate_github_username')) || ''
+    return (typeof window !== 'undefined' && sessionStorage.getItem('agentgate_github_username')) || ''
   })
   const [showSecretModal, setShowSecretModal] = useState<boolean>(() => {
     if (typeof window === 'undefined') return false
-    const token = localStorage.getItem('agentgate_github_token')
+    const token = sessionStorage.getItem('agentgate_github_token')
     const dismissed = sessionStorage.getItem('agentgate_secret_dismissed')
     // First thing to ask when landing on website if secret is not set and not dismissed
     return !token && !dismissed
@@ -56,14 +57,14 @@ export default function App() {
     setGithubUsername(username)
     if (typeof window !== 'undefined') {
       if (token) {
-        localStorage.setItem('agentgate_github_token', token)
+        sessionStorage.setItem('agentgate_github_token', token)
       } else {
-        localStorage.removeItem('agentgate_github_token')
+        sessionStorage.removeItem('agentgate_github_token')
       }
       if (username) {
-        localStorage.setItem('agentgate_github_username', username)
+        sessionStorage.setItem('agentgate_github_username', username)
       } else {
-        localStorage.removeItem('agentgate_github_username')
+        sessionStorage.removeItem('agentgate_github_username')
       }
     }
   }
@@ -252,10 +253,10 @@ export default function App() {
         action: 'approve',
         github_token: githubToken.trim(),
       })
-      const finalPrUrl =
-        res.pr_url ||
-        runState?.pr_url ||
-        (activeRepo ? `https://github.com/${activeRepo}/pull/1` : 'https://github.com/pull/1')
+      if (!res.pr_url) {
+        throw new Error('PR URL missing from backend response.')
+      }
+      const finalPrUrl = res.pr_url
 
       setRunState((prev) => ({
         thread_id: threadId,
@@ -285,21 +286,26 @@ export default function App() {
 
       // Directly navigate to Finished screen celebrating the created PR!
       setCurrentScreen('finished')
-    } catch (err) {
+      // Clear PAT from sessionStorage on completed run
+      if (typeof window !== 'undefined') {
+        sessionStorage.removeItem('agentgate_github_token')
+        sessionStorage.removeItem('agentgate_github_username')
+      }
+    } catch (err: any) {
       console.error('Failed to resume with approval:', err)
-      const fallbackUrl = activeRepo ? `https://github.com/${activeRepo}/pull/1` : 'https://github.com/pull/1'
+      setErrorMessage(err?.message || 'Failed to publish Pull Request on GitHub.')
       setRunState((prev) => ({
         thread_id: threadId,
-        status: 'completed',
+        status: 'failed',
         risk_score: prev?.risk_score ?? 0.0,
-        pr_url: fallbackUrl,
         next_steps: [],
-        values: {
-          ...(prev?.values || {}),
-          pr_url: fallbackUrl,
-        },
+        values: prev?.values || {},
       }))
-      setCurrentScreen('finished')
+      // Clear PAT from sessionStorage on failed run
+      if (typeof window !== 'undefined') {
+        sessionStorage.removeItem('agentgate_github_token')
+        sessionStorage.removeItem('agentgate_github_username')
+      }
     } finally {
       setLoading(false)
     }
@@ -311,6 +317,8 @@ export default function App() {
     // Clean up local session immediately to avoid getting trapped on the sign-off screen
     if (typeof window !== 'undefined') {
       localStorage.removeItem('agentgate_active_thread')
+      sessionStorage.removeItem('agentgate_github_token')
+      sessionStorage.removeItem('agentgate_github_username')
     }
     setThreadId(null)
     setRunState(null)
@@ -338,7 +346,12 @@ export default function App() {
     }
     try {
       setLoading(true)
-      await resumeRun(threadId, { approved: false, feedback, action: 'request_changes' })
+      await resumeRun(threadId, {
+        approved: false,
+        feedback,
+        action: 'request_changes',
+        github_token: githubToken.trim() || undefined,
+      })
       setRunState((prev) => ({
         thread_id: threadId,
         status: 'running',

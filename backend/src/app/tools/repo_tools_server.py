@@ -1,8 +1,15 @@
-"""Custom FastMCP server providing repository risk evaluation and test parsing tools."""
+"""Custom MCP server providing repository risk evaluation and test parsing tools.
+
+Registers two MCP tools (``compute_risk_score`` and ``parse_test_output``) and
+exports an ASGI web app (``mcp_app``) that FastAPI mounts at ``/tools``.
+
+The pure functions ``parse_test_output_fn`` and ``compute_risk_score_fn`` are
+unchanged; they are wrapped by the MCP tool decorators.
+"""
 
 import re
 import logging
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 logger = logging.getLogger(__name__)
 
@@ -131,64 +138,46 @@ def compute_risk_score_fn(
     }
 
 
-# FastMCP / MCPServer Setup
-def _get_mcp_server_instance() -> Optional[Any]:
-    """Dynamically initialize FastMCP or MCPServer instance across MCP v1 and v2."""
-    import importlib
+# ---------------------------------------------------------------------------
+# MCP server (MCP 2.x only — no v1/v2 dual support)
+# Stateless mode: subscriptions=False; JSON responses are the default content type.
+# ---------------------------------------------------------------------------
+from mcp.server.mcpserver import MCPServer  # noqa: E402
 
-    server_cls = None
-    try:
-        mod = importlib.import_module("mcp.server.mcpserver")
-        server_cls = getattr(mod, "MCPServer", None)
-    except Exception:
-        pass
-
-    if server_cls is None:
-        try:
-            mod = importlib.import_module("mcp.server.fastmcp")
-            server_cls = getattr(mod, "FastMCP", None)
-        except Exception:
-            pass
-
-    if server_cls is not None:
-        try:
-            return server_cls("repo-tools-server")
-        except Exception:
-            return None
-    return None
+_mcp_server = MCPServer(
+    "repo-tools-server",
+    subscriptions=False,  # stateless mode: no subscription bus
+)
 
 
-mcp_server = _get_mcp_server_instance()
+@_mcp_server.tool()
+def parse_test_output(raw_output: str) -> Dict[str, Any]:
+    """Parse raw test suite output into structured results."""
+    return parse_test_output_fn(raw_output)
 
-if mcp_server is not None:
-    @mcp_server.tool()
-    def parse_test_output(raw_output: str) -> Dict[str, Any]:
-        """Parse raw test suite output into structured results."""
-        return parse_test_output_fn(raw_output)
 
-    @mcp_server.tool()
-    def compute_risk_score(
-        files_changed: List[str],
-        diff_lines: int,
-        touches_core_logic: bool = False,
-        test_coverage_delta: float = 0.0,
-    ) -> Dict[str, Any]:
-        """Compute risk score and identify risk factors for candidate code change."""
-        return compute_risk_score_fn(
-            files_changed, diff_lines, touches_core_logic, test_coverage_delta
-        )
-else:
-    def parse_test_output(raw_output: str) -> Dict[str, Any]:
-        """Fallback test parser tool."""
-        return parse_test_output_fn(raw_output)
+@_mcp_server.tool()
+def compute_risk_score(
+    files_changed: List[str],
+    diff_lines: int,
+    touches_core_logic: bool = False,
+    test_coverage_delta: float = 0.0,
+) -> Dict[str, Any]:
+    """Compute risk score and identify risk factors for candidate code change."""
+    return compute_risk_score_fn(
+        files_changed, diff_lines, touches_core_logic, test_coverage_delta
+    )
 
-    def compute_risk_score(
-        files_changed: List[str],
-        diff_lines: int,
-        touches_core_logic: bool = False,
-        test_coverage_delta: float = 0.0,
-    ) -> Dict[str, Any]:
-        """Fallback risk score tool."""
-        return compute_risk_score_fn(
-            files_changed, diff_lines, touches_core_logic, test_coverage_delta
-        )
+
+# Build the ASGI web app once; clients connect at /tools/mcp (SSE endpoint)
+mcp_app = _mcp_server.sse_app()
+
+# Export both the server object and the web app
+__all__ = [
+    "parse_test_output_fn",
+    "compute_risk_score_fn",
+    "parse_test_output",
+    "compute_risk_score",
+    "_mcp_server",
+    "mcp_app",
+]

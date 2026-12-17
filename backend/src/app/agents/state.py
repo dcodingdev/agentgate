@@ -39,7 +39,9 @@ class SWEState(TypedDict, total=False):
 
     # Code generation and patch application
     patch_diff: Optional[str]
+    patch_files: Dict[str, Dict[str, Any]]
     files_changed: List[str]
+    base_branch: Optional[str]
 
     # Test execution & verification
     test_results: Optional[Dict[str, Any]]
