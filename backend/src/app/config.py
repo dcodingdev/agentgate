@@ -107,6 +107,9 @@ class Settings(BaseSettings):
         result: list[str] = []
         for entry in v:
             entry = entry.strip().lower().rstrip("/")
+            if entry == "*":
+                result.append(entry)
+                continue
             parts = entry.split("/")
             if len(parts) == 2 and parts[0] and parts[1]:
                 result.append(entry)

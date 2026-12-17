@@ -118,6 +118,12 @@ def test_allowed_repos_drops_bad_shape():
     assert s.allowed_repos == ["owner/repo"]
 
 
+def test_allowed_repos_wildcard_preserved():
+    """The wildcard '*' is preserved so guardrail allows all repos."""
+    s = Settings(env="development", allowed_repos='["*"]')
+    assert s.allowed_repos == ["*"]
+
+
 # ---------------------------------------------------------------------------
 # Production guards
 # ---------------------------------------------------------------------------

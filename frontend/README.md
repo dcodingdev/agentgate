@@ -1,32 +1,121 @@
-# React + TypeScript + Vite
+# AgentGate Frontend
 
-This template provides a minimal setup to get React working in Vite with HMR and some Oxlint rules.
+React + TypeScript + Vite frontend for the AgentGate autonomous SWE agent system. Communicates with the FastAPI backend via REST API and Server-Sent Events (SSE) for real-time run monitoring.
 
-Currently, two official plugins are available:
+## Features
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
+- **React 19** with TypeScript for type-safe UI development
+- **Vite** for fast dev server and production builds
+- **Tailwind CSS v4** for utility-first styling
+- **lucide-react** for iconography
+- **fetch-event-source** for SSE connections with custom headers (replaces native `EventSource`)
+- **OXLint** for fast Rust-based linting
 
-## React Compiler
+## Security Measures
 
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
+- **X-Access-Code Header**: Sent on every API call; stored in `sessionStorage` (clears on tab close).
+- **GitHub PAT in sessionStorage**: Personal Access Token stored in `sessionStorage` (not `localStorage`); cleared on tab close and on run completion, rejection, or failure.
+- **Only Run ID in localStorage**: `agentgate_active_thread` is the only value persisted to `localStorage`.
+- **Content Security Policy**: CSP headers configured in `vercel.json` restricting script, style, font, image, and connect sources.
+- **No `dangerouslySetInnerHTML`**: Issue text, diffs, and logs render as text; React escapes by default.
 
-## Expanding the Oxlint configuration
+## Configuration
 
-If you are developing a production application, we recommend enabling type-aware lint rules by installing `oxlint-tsgolint` and editing `.oxlintrc.json`:
+### Environment Variables
 
-```json
-{
-  "$schema": "./node_modules/oxlint/configuration_schema.json",
-  "plugins": ["react", "typescript", "oxc"],
-  "options": {
-    "typeAware": true
-  },
-  "rules": {
-    "react/rules-of-hooks": "error",
-    "react/only-export-components": ["warn", { "allowConstantExport": true }]
-  }
-}
+- `VITE_API_URL`: Backend API URL (defaults to empty, uses Vite dev proxy or relative path)
+
+### Vercel Deployment
+
+`vercel.json` configures:
+- SPA rewrites to `index.html`
+- Security headers: CSP, X-Content-Type-Options, Referrer-Policy, X-Frame-Options: DENY
+
+## Project Structure
+
+```
+frontend/
+├── README.md
+├── package.json
+├── pnpm-lock.yaml
+├── vercel.json              # Vercel deployment config + security headers
+├── vite.config.ts           # Vite configuration
+├── tsconfig.json            # TypeScript configuration
+├── index.html               # HTML entry point (loads Google Fonts)
+├── public/
+│   ├── icons.svg
+│   └── favicon.svg
+├── src/
+│   ├── main.tsx             # React entry point
+│   ├── App.tsx              # App shell, screen routing, SSE listener, HITL handlers
+│   ├── index.css            # Tailwind CSS imports
+│   ├── types/               # TypeScript type definitions
+│   ├── services/
+│   │   └── api.ts           # API client (createRun, getRunState, resumeRun, subscribeToRunEvents)
+│   ├── components/
+│   │   ├── TopAppBar.tsx
+│   │   ├── LeftNavRail.tsx
+│   │   ├── PipelineStepTracker.tsx
+│   │   ├── GitHubSecretModal.tsx
+│   │   └── screens/
+│   │       ├── SetupScreen.tsx          # Access code field, GitHub issue input
+│   │       ├── LiveSandboxScreen.tsx
+│   │       ├── ApprovalGateScreen.tsx
+│   │       ├── FinishedScreen.tsx
+│   │       └── PoliciesScreen.tsx
+│   └── utils/
+│       └── terminology.ts
 ```
 
-See the [Oxlint rules documentation](https://oxc.rs/docs/guide/usage/linter/rules) for the full list of rules and categories.
+## Quick Start
+
+### 1. Install Dependencies
+
+```bash
+pnpm install
+# or
+npm install
+```
+
+### 2. Development
+
+```bash
+pnpm dev
+# or
+npm run dev
+```
+
+### 3. Build
+
+```bash
+pnpm build
+# or
+npm run build
+```
+
+### 4. Lint
+
+```bash
+pnpm lint
+# or
+npm run lint
+```
+
+### 5. Preview Production Build
+
+```bash
+pnpm preview
+# or
+npm run preview
+```
+
+## Tech Stack
+
+- **React 19** — UI framework
+- **TypeScript** — Type safety
+- **Vite 8** — Build tool and dev server
+- **Tailwind CSS v4** — Styling
+- **lucide-react** — Icons
+- **@microsoft/fetch-event-source** — SSE client with custom headers
+- **OXLint** — Linting
+- **pnpm** — Package manager
